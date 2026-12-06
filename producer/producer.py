@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
@@ -9,6 +10,7 @@ from kafka.errors import KafkaError
 # Configuration
 KAFKA_SERVER = "localhost:9092"
 TOPIC_NAME = "parking.raw"
+SEND_DELAY_SEC = 0.01  # simulate a real-time stream
 
 CSV_FILE = (
     Path(__file__).resolve().parent.parent
@@ -55,6 +57,7 @@ try:
                 # Confirm message delivery
                 future.get(timeout=30)
                 sent_count += 1
+                time.sleep(SEND_DELAY_SEC)
 
             except KafkaError as error:
                 failed_count += 1

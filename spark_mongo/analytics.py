@@ -45,6 +45,13 @@ PARKING_STATUS_SCHEMA = StructType([
 
 
 
+def to_int(df, cols):
+    """Cast Spark LongType counts to 32-bit Int so MongoDB matches the schema."""
+    for c in cols:
+        df = df.withColumn(c, F.col(c).cast("int"))
+    return df
+
+
 def has_rows(df):
     return len(df.take(1)) > 0
 
@@ -143,7 +150,7 @@ def clean_batch(batch_df):
 
         .withColumn(
             "Occupancy_Status",
-            F.lower(F.trim(F.col("Occupancy_Status")))
+            F.initcap(F.trim(F.col("Occupancy_Status")))
         )
 
         .withColumn(
@@ -167,8 +174,8 @@ def clean_batch(batch_df):
             & F.col("Parking_Lot_Section").isNotNull()
             & (F.col("Parking_Lot_Section") != "")
             & F.col("Occupancy_Status").isin(
-                "occupied",
-                "vacant"
+                "Occupied",
+                "Vacant"
             )
         )
 
@@ -278,8 +285,8 @@ def run_analytics(history_df):
 
     valid_history = history_df.filter(
         F.col("Occupancy_Status").isin(
-            "occupied",
-            "vacant"
+            "Occupied",
+            "Vacant"
         )
     )
 
@@ -310,14 +317,14 @@ def run_analytics(history_df):
 
             F.sum(
                 F.when(
-                    F.col("Occupancy_Status") == "occupied",
+                    F.col("Occupancy_Status") == "Occupied",
                     1
                 ).otherwise(0)
             ).alias("Occupied_Spots"),
 
             F.sum(
                 F.when(
-                    F.col("Occupancy_Status") == "vacant",
+                    F.col("Occupancy_Status") == "Vacant",
                     1
                 ).otherwise(0)
             ).alias("Vacant_Spots")
@@ -356,7 +363,7 @@ def run_analytics(history_df):
     )
 
     save_to_mongo(
-        parking_analytics,
+        to_int(parking_analytics, ["Total_Spots", "Occupied_Spots", "Vacant_Spots"]),
         "parking_analytics"
     )
 
@@ -369,7 +376,7 @@ def run_analytics(history_df):
         hourly_spots
 
         .filter(
-            F.col("Occupancy_Status") == "occupied"
+            F.col("Occupancy_Status") == "Occupied"
         )
 
         .groupBy(
@@ -401,9 +408,10 @@ def run_analytics(history_df):
     )
 
     save_to_mongo(
-        peak_hours,
+        to_int(peak_hours, ["Occupied_Spot_Readings"]),
         "peak_hours_analytics"
     )
+
 
 
     # Analytics 3: section_analytics
@@ -420,14 +428,14 @@ def run_analytics(history_df):
 
             F.sum(
                 F.when(
-                    F.col("Occupancy_Status") == "occupied",
+                    F.col("Occupancy_Status") == "Occupied",
                     1
                 ).otherwise(0)
             ).alias("Occupied"),
 
             F.sum(
                 F.when(
-                    F.col("Occupancy_Status") == "vacant",
+                    F.col("Occupancy_Status") == "Vacant",
                     1
                 ).otherwise(0)
             ).alias("Vacant")
@@ -440,7 +448,7 @@ def run_analytics(history_df):
 
         .filter(
 
-            (F.col("Occupancy_Status") == "occupied")
+            (F.col("Occupancy_Status") == "Occupied")
 
             & F.col("Parking_Duration").isNotNull()
 
@@ -522,7 +530,7 @@ def run_analytics(history_df):
     )
 
     save_to_mongo(
-        section_analytics,
+        to_int(section_analytics, ["Occupied", "Vacant"]),
         "section_analytics"
     )
 
@@ -536,7 +544,11 @@ def run_analytics(history_df):
 
         .filter(
 
-            F.col("Entry_Time").between(0, 23)
+            (F.col("Occupancy_Status") == "Occupied")
+
+            & (F.col("Parking_Duration") > 0)
+
+            & F.col("Entry_Time").between(0, 23)
 
             & F.col("Exit_Time").between(0, 23)
 
@@ -619,7 +631,7 @@ def run_analytics(history_df):
     )
 
     save_to_mongo(
-        traffic_analytics,
+        to_int(traffic_analytics, ["Cars_Entered", "Cars_Exited"]),
         "traffic_analytics"
     )
 
@@ -677,6 +689,9 @@ def analyze_parking(batch_df, batch_id):
         history_df.unpersist()
 
     print(
-        f"Batch {batch_id}: all five analytics collections updated."
+        f"Batch {batch_id}: all analytics collections updated."
     )
+
+
+
 
