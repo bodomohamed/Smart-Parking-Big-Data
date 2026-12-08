@@ -6,15 +6,9 @@ uri = os.environ["MONGO_URI"]
 spark = (
     SparkSession.builder
     .appName("MongoSparkConnectorTest")
-    .config(
-        "spark.jars.packages",
-        "org.mongodb.spark:mongo-spark-connector_2.13:11.2.0"
-    )
-    .config("spark.jars.ivy", "/tmp/ivy")
     .getOrCreate()
 )
-data = [(1, "connector works")]
-df = spark.createDataFrame(data, ["id", "status"])
+df = spark.range(1).selectExpr("1 AS id", "'connector works' AS status")
 
 df.write.format("mongodb") \
     .mode("overwrite") \

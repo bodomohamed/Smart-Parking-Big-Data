@@ -37,7 +37,7 @@ input_schema = StructType([
 kafka_df = (
     spark.readStream
     .format("kafka")
-    .option("kafka.bootstrap.servers", "kafka:19092")
+    .option("kafka.bootstrap.servers", "localhost:9092")
     .option("subscribe", "parking.clean")
     .option("startingOffsets", "earliest")
     .load()
@@ -73,7 +73,7 @@ query = (
     parking_df.writeStream
     .outputMode("append")
     .foreachBatch(process_batch)
-    .option("checkpointLocation", "/tmp/parking-checkpoint")
+    .option("checkpointLocation", "D:/smart_parking_full/spark_mongo/parking-checkpoint-capacity")
     .start()
 )
 

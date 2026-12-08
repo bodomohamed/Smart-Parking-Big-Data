@@ -14,3 +14,19 @@ spark/spark-warehouse/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local Python environment
+.venv_spark/
+
+# Spark checkpoints and generated runtime data
+spark_mongo/parking-checkpoint/
+spark_mongo/parking-checkpoint-capacity/
+spark_mongo/spark-warehouse/
+spark_mongo/metastore_db/
+
+# Runtime output
+*.out
+
+# Local inspection and test output
+kafka_log_inspection.txt
+spark_mongo/smoke_output.txt

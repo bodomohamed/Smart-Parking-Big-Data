@@ -281,124 +281,157 @@ def latest_spot_reading_per_hour(history_df):
 # 6. Analytics Calculations
 
 
+
 def run_analytics(history_df):
 
     valid_history = history_df.filter(
-        F.col("Occupancy_Status").isin(
-            "Occupied",
-            "Vacant"
-        )
+        F.col("Occupancy_Status").isin("Occupied", "Vacant")
     )
 
-    hourly_spots = latest_spot_reading_per_hour(
-        valid_history
-    )
+    hourly_spots = latest_spot_reading_per_hour(valid_history)
 
+    spark = history_df.sparkSession
 
-    # Analytics 1: parking_analytics
-  
-
-    parking_analytics = (
+    # 1. Create hourly timeline
+    timeline = (
         hourly_spots
-
-        .groupBy(
-            "Date",
-            "Hour"
+        .select("Date", "Hour")
+        .distinct()
+        .withColumn(
+            "Bucket_Timestamp",
+            F.to_timestamp(
+                F.concat(
+                    F.col("Date").cast("string"),
+                    F.lit(" "),
+                    F.lpad(F.col("Hour").cast("string"), 2, "0")
+                ),
+                "yyyy-MM-dd HH"
+            )
         )
+    )
 
+    # 2. Create the actual parking capacity: 4 zones x 50 spots
+    capacity = (
+        spark.range(200)
+        .withColumn(
+            "Parking_Lot_Section",
+            F.when(F.col("id") < 50, "Zone A")
+            .when(F.col("id") < 100, "Zone B")
+            .when(F.col("id") < 150, "Zone C")
+            .otherwise("Zone D")
+        )
+        .withColumn(
+            "Parking_Spot_ID",
+            (F.col("id") % 50 + 1).cast("int")
+        )
+        .select("Parking_Lot_Section", "Parking_Spot_ID")
+    )
+
+    # 3. Build all 200 spots for every observed hour
+    grid = timeline.crossJoin(capacity)
+
+    hourly_status = hourly_spots.select(
+        "Date",
+        "Hour",
+        "Parking_Lot_Section",
+        "Parking_Spot_ID",
+        "Occupancy_Status"
+    )
+
+    joined = grid.join(
+        hourly_status,
+        [
+            "Date",
+            "Hour",
+            "Parking_Lot_Section",
+            "Parking_Spot_ID"
+        ],
+        "left"
+    )
+
+    # 4. Carry forward the last known status of every spot
+    state_window = (
+        Window
+        .partitionBy(
+            "Parking_Lot_Section",
+            "Parking_Spot_ID"
+        )
+        .orderBy("Bucket_Timestamp")
+        .rowsBetween(
+            Window.unboundedPreceding,
+            Window.currentRow
+        )
+    )
+
+    snapshots = joined.withColumn(
+        "Known_Status",
+        F.last(
+            "Occupancy_Status",
+            ignorenulls=True
+        ).over(state_window)
+    )
+
+    # 5. Parking analytics: denominator is always 200
+    parking_analytics = (
+        snapshots
+        .groupBy("Date", "Hour")
         .agg(
-
-            F.countDistinct(
-                F.struct(
-                    "Parking_Lot_Section",
-                    "Parking_Spot_ID"
-                )
-            ).alias("Total_Spots"),
+            F.count("*").alias("Total_Spots"),
 
             F.sum(
-                F.when(
-                    F.col("Occupancy_Status") == "Occupied",
-                    1
-                ).otherwise(0)
+            F.when(F.col("Known_Status") == "Occupied", 1)
+            .otherwise(0)
             ).alias("Occupied_Spots"),
 
             F.sum(
-                F.when(
-                    F.col("Occupancy_Status") == "Vacant",
-                    1
-                ).otherwise(0)
-            ).alias("Vacant_Spots")
-        )
+            F.when(F.col("Known_Status") == "Vacant", 1)
+            .otherwise(0)
+            ).alias("Vacant_Spots"),
 
+            F.sum(
+            F.when(F.col("Known_Status").isNull(), 1)
+            .otherwise(0)
+            ).alias("Unknown_Spots")
+)
         .withColumn(
             "Occupancy_Pct",
-
-            F.when(
-                F.col("Total_Spots") > 0,
-
-                F.round(
-                    F.col("Occupied_Spots")
-                    / F.col("Total_Spots")
-                    * 100,
-                    2
-                )
-
-            ).otherwise(F.lit(0.0))
+            F.round(
+                F.col("Occupied_Spots") / F.lit(200) * 100,
+                2
+            )
         )
-
-        .withColumn(
-            "Updated_At",
-            F.current_timestamp()
-        )
-
+        .withColumn("Updated_At", F.current_timestamp())
         .select(
             "Date",
             "Hour",
             "Total_Spots",
             "Occupied_Spots",
             "Vacant_Spots",
+            "Unknown_Spots",
             "Occupancy_Pct",
             "Updated_At"
         )
     )
 
     save_to_mongo(
-        to_int(parking_analytics, ["Total_Spots", "Occupied_Spots", "Vacant_Spots"]),
+        to_int(
+            parking_analytics,
+            ["Total_Spots", "Occupied_Spots", "Vacant_Spots", "Unknown_Spots"]
+        ),
         "parking_analytics"
     )
 
-
-  
-    # Analytics 2: peak_hours_analytics
-  
-
+    # 6. Peak hours analytics
     peak_hours = (
-        hourly_spots
-
-        .filter(
-            F.col("Occupancy_Status") == "Occupied"
-        )
-
-        .groupBy(
-            "Date",
-            "Hour"
-        )
-
+        snapshots
+        .groupBy("Date", "Hour")
         .agg(
-
-            F.countDistinct(
-                F.struct(
-                    "Parking_Lot_Section",
-                    "Parking_Spot_ID"
-                )
+            F.sum(
+                F.when(F.col("Known_Status") == "Occupied", 1)
+                .otherwise(0)
             ).alias("Occupied_Spot_Readings")
         )
-
-        .withColumn(
-            "Updated_At",
-            F.current_timestamp()
-        )
-
+        .withColumn("Updated_At", F.current_timestamp())
         .select(
             "Date",
             "Hour",
@@ -412,154 +445,111 @@ def run_analytics(history_df):
         "peak_hours_analytics"
     )
 
-
-
-    # Analytics 3: section_analytics
-   
-
+    # 7. Section analytics: denominator = 50 spots per zone
+    
     section_base = (
-        hourly_spots
-
+        snapshots
         .groupBy(
             F.col("Parking_Lot_Section").alias("Section")
         )
-
         .agg(
-
             F.sum(
-                F.when(
-                    F.col("Occupancy_Status") == "Occupied",
-                    1
-                ).otherwise(0)
+                F.when(F.col("Known_Status") == "Occupied", 1)
+                .otherwise(0)
             ).alias("Occupied"),
 
             F.sum(
-                F.when(
-                    F.col("Occupancy_Status") == "Vacant",
-                    1
-                ).otherwise(0)
-            ).alias("Vacant")
+                F.when(F.col("Known_Status") == "Vacant", 1)
+                .otherwise(0)
+            ).alias("Vacant"),
+
+            F.sum(
+                F.when(F.col("Known_Status").isNull(), 1)
+                .otherwise(0)
+            ).alias("Unknown"),
+
+            F.countDistinct(
+                F.struct("Date", "Hour")
+            ).alias("Observed_Hours")
         )
     )
 
 
     duration_by_section = (
         valid_history
-
         .filter(
-
             (F.col("Occupancy_Status") == "Occupied")
-
             & F.col("Parking_Duration").isNotNull()
-
             & (F.col("Parking_Duration") >= 0)
         )
-
         .groupBy(
             F.col("Parking_Lot_Section").alias("Section")
         )
-
         .agg(
             F.avg("Parking_Duration").alias("Avg_Duration")
         )
     )
 
-
     section_analytics = (
         section_base
-
-        .join(
-            duration_by_section,
-            "Section",
-            "left"
+        .join(duration_by_section, "Section", "left")
+        .withColumn(
+            "Occupancy_Pct",
+            F.round(
+                F.col("Occupied")
+                / (F.col("Observed_Hours") * F.lit(50))
+                * 100,
+                2
+            )
         )
-
         .withColumn(
             "Avg_Duration",
             F.round("Avg_Duration", 2)
         )
-
-        .withColumn(
-            "Occupancy_Pct",
-
-            F.when(
-
-                (F.col("Occupied") + F.col("Vacant")) > 0,
-
-                F.round(
-
-                    F.col("Occupied")
-                    / (F.col("Occupied") + F.col("Vacant"))
-                    * 100,
-
-                    2
-                )
-
-            ).otherwise(F.lit(0.0))
-        )
     )
-
 
     rank_window = Window.orderBy(
         F.col("Occupancy_Pct").asc()
     )
 
-
     section_analytics = (
         section_analytics
-
         .withColumn(
             "Rare_Usage_Rank",
             F.dense_rank().over(rank_window)
         )
-
-        .withColumn(
-            "Updated_At",
-            F.current_timestamp()
-        )
-
+        .withColumn("Updated_At", F.current_timestamp())
         .select(
-            "Section",
-            "Occupied",
-            "Vacant",
-            "Occupancy_Pct",
-            "Avg_Duration",
-            "Rare_Usage_Rank",
-            "Updated_At"
-        )
+    "Section",
+    "Occupied",
+    "Vacant",
+    "Unknown",
+    "Occupancy_Pct",
+    "Avg_Duration",
+    "Rare_Usage_Rank",
+    "Updated_At"
+)
     )
 
     save_to_mongo(
-        to_int(section_analytics, ["Occupied", "Vacant"]),
+        to_int(
+            section_analytics,
+            ["Occupied", "Vacant", "Unknown"]
+        ),
         "section_analytics"
     )
 
-
-
-    # Analytics 4: traffic_analytics
-
-
+    # 8. Traffic analytics (existing logic)
     sessions = (
         valid_history
-
         .filter(
-
             (F.col("Occupancy_Status") == "Occupied")
-
             & (F.col("Parking_Duration") > 0)
-
             & F.col("Entry_Time").between(0, 23)
-
             & F.col("Exit_Time").between(0, 23)
-
             & F.col("Parking_Duration").isNotNull()
         )
-
-        .withColumn(
-            "Date",
-            F.to_date("Timestamp")
-        )
-
+        .withColumn("Date", F.to_date("Timestamp"))
         .dropDuplicates([
             "Date",
             "Parking_Lot_Section",
@@ -570,57 +560,32 @@ def run_analytics(history_df):
         ])
     )
 
-
     entered = (
         sessions
-
         .groupBy(
             "Date",
             F.col("Entry_Time").alias("Hour")
         )
-
-        .agg(
-            F.count("*").alias("Cars_Entered")
-        )
+        .agg(F.count("*").alias("Cars_Entered"))
     )
-
 
     exited = (
         sessions
-
         .groupBy(
             "Date",
             F.col("Exit_Time").alias("Hour")
         )
-
-        .agg(
-            F.count("*").alias("Cars_Exited")
-        )
+        .agg(F.count("*").alias("Cars_Exited"))
     )
-
 
     traffic_analytics = (
         entered
-
-        .join(
-            exited,
-            ["Date", "Hour"],
-            "full"
-        )
-
+        .join(exited, ["Date", "Hour"], "full")
         .fillna(
             0,
-            subset=[
-                "Cars_Entered",
-                "Cars_Exited"
-            ]
+            subset=["Cars_Entered", "Cars_Exited"]
         )
-
-        .withColumn(
-            "Updated_At",
-            F.current_timestamp()
-        )
-
+        .withColumn("Updated_At", F.current_timestamp())
         .select(
             "Date",
             "Hour",
@@ -631,9 +596,13 @@ def run_analytics(history_df):
     )
 
     save_to_mongo(
-        to_int(traffic_analytics, ["Cars_Entered", "Cars_Exited"]),
+        to_int(
+            traffic_analytics,
+            ["Cars_Entered", "Cars_Exited"]
+        ),
         "traffic_analytics"
     )
+
 
 
 
